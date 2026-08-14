@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools>=77"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "mimosa"
+version = "1.0.0"
+description = "Reference selection"
+readme = "README.md"
+requires-python = ">=3.11"
+license = "MIT"                  # <- replace with your actual SPDX id
+license-files = ["LICENSE"]
+authors = [{name = "Jared Johnson", email = "jared.johnson@doh.wa.gov"}]
+classifiers = [
+  "Programming Language :: Python :: 3",
+  "Intended Audience :: Science/Research",
+  "Topic :: Scientific/Engineering :: Bio-Informatics",
+]
+
+# screed is pure Python, so this installs anywhere without a compiler.
+# minimap2 is an external binary and cannot be declared here; install it with
+# conda install -c bioconda minimap2
+dependencies = [
+  "screed>=1.2",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8"]
+
+[project.scripts]
+mimosa = "mimosa.cli:main"
+
+[project.urls]
+Homepage = "https://github.com/NW-PaGe/vaper"
+Source = "https://github.com/NW-PaGe/vaper"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+include = ["mimosa*"]

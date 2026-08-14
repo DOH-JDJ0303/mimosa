@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: mimosa
+Version: 1.0.0
+Summary: Reference selection
+Author-email: Jared Johnson <jared.johnson@doh.wa.gov>
+License-Expression: MIT
+Project-URL: Homepage, https://github.com/NW-PaGe/vaper
+Project-URL: Source, https://github.com/NW-PaGe/vaper
+Classifier: Programming Language :: Python :: 3
+Classifier: Intended Audience :: Science/Research
+Classifier: Topic :: Scientific/Engineering :: Bio-Informatics
+Requires-Python: >=3.11
+Description-Content-Type: text/markdown
+License-File: LICENSE
+Requires-Dist: screed>=1.2
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Dynamic: license-file
