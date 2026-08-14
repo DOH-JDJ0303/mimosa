@@ -22,6 +22,8 @@ classifiers = [
 # conda install -c bioconda minimap2
 dependencies = [
   "screed>=1.2",
+  "numpy",
+  "scipy"
 ]
 
 [project.optional-dependencies]

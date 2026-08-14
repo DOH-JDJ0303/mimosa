@@ -3,8 +3,11 @@ from __future__ import annotations
 import csv
 import logging
 from collections import defaultdict
-from itertools import combinations
 from pathlib import Path
+
+import numpy as np
+from scipy.optimize import milp, LinearConstraint, Bounds
+from scipy.sparse import coo_array
 
 LOGGER = logging.getLogger(__name__)
 
@@ -126,31 +129,83 @@ def collapse_reference_groups(ref_to_contigs):
     return group_members, group_cover
 
 
+# ---------------------------------------------------------------------------
+# Minimum set cover via MILP (scipy.optimize.milp / HiGHS)
+# ---------------------------------------------------------------------------
+
+def _cover_matrix(group_cover, contigs):
+    """Sparse (groups x contigs) 0/1 incidence matrix plus the group-id order."""
+    groups = list(group_cover)
+    cidx = {c: j for j, c in enumerate(contigs)}
+    rows, cols = [], []
+    for i, g in enumerate(groups):
+        for c in group_cover[g]:
+            j = cidx.get(c)
+            if j is not None:
+                rows.append(i)
+                cols.append(j)
+    data = np.ones(len(rows))
+    A = coo_array((data, (rows, cols)), shape=(len(groups), len(contigs))).tocsr()
+    return groups, A
+
+
+def best_min_cover(group_cover, all_contigs, quality=None):
+    """
+    Minimum-cardinality group cover, tie-broken to maximise summed group
+    quality, using a two-stage lexicographic MILP:
+
+        stage 1  minimise the number of groups          -> k*
+        stage 2  fix count == k*, maximise summed quality of the chosen groups
+
+    ``quality`` maps group id -> score (default: all zero, i.e. return any one
+    minimum cover). Passing each group's best-representative explained fraction
+    makes stage 2 maximise total explained coverage, so the single solve returns
+    the fewest-references / most-coverage set directly - no enumeration of ties.
+
+    Returns ``[tuple(group_ids)]`` (a single optimal cover) or ``[]`` if some
+    contig cannot be covered by any group.
+    """
+    contigs = list(all_contigs)
+    if not contigs:
+        return []
+
+    groups, A = _cover_matrix(group_cover, contigs)
+    n = len(groups)
+    if n == 0:
+        return []
+
+    cover = LinearConstraint(A.T, lb=np.ones(len(contigs)), ub=np.inf)
+    bounds = Bounds(np.zeros(n), np.ones(n))
+    integ = np.ones(n)
+
+    # stage 1: fewest groups
+    r1 = milp(c=np.ones(n), integrality=integ, bounds=bounds, constraints=cover)
+    if not r1.success or r1.x is None:
+        return []                                   # a contig is uncoverable
+    k = int(round(r1.x.sum()))
+
+    if quality is None:
+        chosen = np.flatnonzero(r1.x > 0.5)
+        return [tuple(groups[i] for i in chosen)]
+
+    # stage 2: among covers of size k, maximise summed quality
+    q = np.array([quality.get(g, 0.0) for g in groups])
+    count_eq = LinearConstraint(np.ones(n), lb=k, ub=k)
+    r2 = milp(c=-q, integrality=integ, bounds=bounds, constraints=[cover, count_eq])
+    res = r2 if (r2.success and r2.x is not None) else r1
+    chosen = np.flatnonzero(res.x > 0.5)
+    return [tuple(groups[i] for i in chosen)]
+
+
 def minimum_cover_groups(group_cover, all_contigs):
     """
-    Find every minimum-cardinality group combination that covers all contigs.
+    One minimum-cardinality set of groups covering every contig.
+
+    Thin wrapper over :func:`best_min_cover` with no quality weighting, kept for
+    callers that only need a smallest cover. Returns ``[tuple(group_ids)]`` or
+    ``[]`` when no cover exists.
     """
-
-    groups = list(group_cover)
-
-    for k in range(1, len(groups) + 1):
-
-        solutions = []
-
-        for combo in combinations(groups, k):
-
-            covered = set()
-
-            for g in combo:
-                covered |= group_cover[g]
-
-            if covered >= all_contigs:
-                solutions.append(combo)
-
-        if solutions:
-            return solutions
-
-    return []
+    return best_min_cover(group_cover, all_contigs, quality=None)
 
 
 def _reference_coverage(ref, ref_records):
@@ -170,24 +225,6 @@ def _reference_coverage(ref, ref_records):
         "explained_fraction": frac,
         "num_contigs": len(recs),
     }
-
-
-def _solution_rank(m):
-    """
-    Total ordering over group solutions, best first.
-
-    Every component is a value computed from the alignments, so the ranking is
-    identical across runs, machines, and hash seeds. The final element is the
-    sorted reference tuple, which guarantees a total order even when two
-    solutions are numerically identical.
-    """
-    return (
-        -m["total_coverage"],
-        -m["summed_est_matches"],
-        -m["min_explained_fraction"],
-        m["num_refs"],
-        tuple(sorted(m["references"])),
-    )
 
 
 def _query_contigs_from_paf(paf):
@@ -243,6 +280,20 @@ def _contig_assignments(references, ref_records):
     return assignments
 
 
+def assign_contigs(paf, references, min_query_cov=0.10):
+    """
+    Public contig->reference assignment for a fixed set of references.
+
+    Rebuilds the alignment maps under the same query-coverage filter used during
+    selection and returns the dict from :func:`_contig_assignments`: one entry
+    per explained contig, keyed by contig name, recording the best-matching
+    selected reference and the contig's full length. Contigs that align to none
+    of ``references`` are simply absent.
+    """
+    _, _, ref_records = build_maps(paf, min_qcov=min_query_cov)
+    return _contig_assignments(references, ref_records)
+
+
 def _log_query_coverage(assignments, query_contigs):
     """Report how much of the query the selected references account for."""
     total_n = len(query_contigs)
@@ -275,20 +326,6 @@ def _log_query_coverage(assignments, query_contigs):
         "bases_total": total_bp,
         "bases_covered": covered_bp,
     }
-
-def assign_contigs(paf, references, min_query_cov=0.10):
-    """
-    Public contig->reference assignment for a fixed set of references.
-
-    Rebuilds the alignment maps under the same query-coverage filter used during
-    selection and returns the dict from :func:`_contig_assignments`: one entry
-    per explained contig, keyed by contig name, recording the best-matching
-    selected reference and the contig's full length. Contigs that align to none
-    of ``references`` are simply absent, which the summary layer treats as
-    "no reference".
-    """
-    _, _, ref_records = build_maps(paf, min_qcov=min_query_cov)
-    return _contig_assignments(references, ref_records)
 
 
 def _write_contig_summary(
@@ -347,13 +384,14 @@ def _write_selection_metrics(
     """
     Write reference-selection metrics to the work directory for troubleshooting.
 
-    ``scored`` is the ranked list of group-solution metric dicts (best first;
-    the selected solution is placed first and flagged via its ``selected`` key).
+    ``scored`` is a list of solution-metric dicts (the selected solution is
+    placed first and flagged via its ``selected`` key). Under the MILP selector
+    this list holds the single optimal solution, but the file layout is
+    unchanged so downstream steps keep working.
 
-    - ranking_file:  one row per group solution, in ranked order, with the total
-      coverage used to choose between them plus supporting stats (number of
-      references, summed estimated matches, and the minimum / average explained
-      fraction).
+    - ranking_file:  one row per solution, with the total coverage used to
+      choose it plus supporting stats (number of references, summed estimated
+      matches, and the minimum / average explained fraction).
     - selected_file: the per-reference breakdown of the winning set.
 
     An empty ``scored`` still writes headers so downstream steps always find the
@@ -410,22 +448,20 @@ def best(paf, min_query_cov=0.10, min_ref_cov=0.50, outdir=None, query_contigs=N
     """
     Select the best set of references explaining the query contigs.
 
-    The candidate reference sets are the minimum-cardinality group combinations
-    that cover every contig. Each reference belonging to a group solution has its
-    coverage estimated exactly once; within each group the best-covered member
-    (meeting ``min_ref_cov``) is used as the representative. The total coverage of
-    a group solution is the summed explained fraction of its representatives, and
-    the solution with the highest total coverage is selected.
-
-    Ties are resolved deterministically rather than at random, so the same
-    alignments always yield the same reference set: first by summed estimated
-    matches, then by the worst per-reference explained fraction, then by fewest
-    references, and finally by sorted reference name.
+    References are grouped by identical contig coverage, each candidate
+    reference's coverage is estimated once, and every group is scored by its
+    best representative - the highest-covered member meeting ``min_ref_cov``.
+    A single two-stage MILP (:func:`best_min_cover`) then picks the
+    minimum-cardinality set of groups that covers every contig and, among all
+    such minimum sets, maximises the summed explained fraction of the
+    representatives. This replaces the previous enumerate-every-minimum-cover
+    approach with one solver call while optimising the same objective (fewest
+    references first, then most coverage).
 
     When ``outdir`` is provided, three CSVs are written there for
-    troubleshooting: the ranked table of group solutions, the winning set's
-    per-reference breakdown, and a per-contig summary associating every query
-    contig with the selected reference that explains it.
+    troubleshooting: the selected solution's summary, its per-reference
+    breakdown, and a per-contig summary associating every query contig with the
+    selected reference that explains it.
 
     ``query_contigs`` is an optional ``{contig: length}`` map of the entire
     query assembly, used as the denominator when reporting how much of the query
@@ -433,9 +469,9 @@ def best(paf, min_query_cov=0.10, min_ref_cov=0.50, outdir=None, query_contigs=N
     PAF, which omits contigs that failed to align anywhere and so overstates
     coverage.
 
-    Returns a list of (total_coverage, references) tuples with the selected
-    solution first, or an empty list if no complete, qualifying reference set
-    exists.
+    Returns a list holding the selected ``(total_coverage, references)`` tuple,
+    or an empty list if no complete, qualifying reference set exists. (The list
+    return type is retained for compatibility with the previous ranked output.)
     """
     LOGGER.info(
         f"Selecting reference set: alignments={len(paf)}, "
@@ -469,20 +505,53 @@ def best(paf, min_query_cov=0.10, min_ref_cov=0.50, outdir=None, query_contigs=N
             _write_contig_summary({}, query_contigs, outdir)
         return []
 
-    group_members, group_cover = collapse_reference_groups(
-        ref_to_contigs
-    )
+    group_members, group_cover = collapse_reference_groups(ref_to_contigs)
     LOGGER.info(
         f"Collapsed {len(ref_to_contigs)} reference(s) into "
         f"{len(group_members)} group(s) of identical contig coverage"
     )
 
-    group_solutions = minimum_cover_groups(
-        group_cover,
-        all_contigs,
+    # Estimate coverage once for every candidate reference. Coverage depends
+    # only on the alignments, not the cover, so it can be computed up front and
+    # reused to weight the MILP.
+    ref_coverage = {}
+    for members in group_members.values():
+        for ref in members:
+            if ref not in ref_coverage:
+                ref_coverage[ref] = _reference_coverage(ref, ref_records)
+
+    LOGGER.info(
+        f"Estimated coverage for {len(ref_coverage)} candidate reference(s) "
+        f"across {len(group_members)} group(s)"
     )
 
-    if not group_solutions:
+    # Each group's representative is its best-covered member meeting min_ref_cov;
+    # its explained fraction is the group's quality weight for the MILP. A group
+    # with no qualifying member contributes zero quality and no representative.
+    def _reference_rank(ref):
+        cov = ref_coverage[ref]
+        return (cov["explained_fraction"], cov["est_matches"])
+
+    group_rep = {}
+    quality = {}
+    for g, members in group_members.items():
+        eligible = sorted(
+            r for r in members
+            if ref_coverage[r]["explained_fraction"] >= min_ref_cov
+        )
+        if eligible:
+            rep = max(eligible, key=_reference_rank)
+            group_rep[g] = rep
+            quality[g] = ref_coverage[rep]["explained_fraction"]
+        else:
+            group_rep[g] = None
+            quality[g] = 0.0
+            LOGGER.debug(f"Group {g}: no member meets min_ref_cov={min_ref_cov}")
+
+    # Minimum-cardinality cover, tie-broken to maximise summed coverage quality.
+    solutions = best_min_cover(group_cover, all_contigs, quality=quality)
+
+    if not solutions:
         LOGGER.warning(
             f"No combination of references covers all {len(all_contigs)} "
             f"contig(s); cannot form a complete reference set."
@@ -493,80 +562,16 @@ def best(paf, min_query_cov=0.10, min_ref_cov=0.50, outdir=None, query_contigs=N
             _write_contig_summary({}, query_contigs, outdir)
         return []
 
-    LOGGER.info(
-        f"Minimum cover uses {len(group_solutions[0])} group(s); "
-        f"{len(group_solutions)} equivalent solution(s) found"
-    )
+    solution = solutions[0]
+    LOGGER.info(f"Optimal cover uses {len(solution)} group(s)")
 
-    # Estimate coverage once for every reference that belongs to a group
-    # solution. References within a group are interchangeable only in which
-    # contigs they explain, so each is scored on its own merits.
-    used_groups = set()
-    for solution in group_solutions:
-        used_groups.update(solution)
+    reps = [group_rep[g] for g in solution if group_rep[g] is not None]
 
-    ref_coverage = {}
-    for g in used_groups:
-        for ref in group_members[g]:
-            if ref not in ref_coverage:
-                ref_coverage[ref] = _reference_coverage(ref, ref_records)
-
-    LOGGER.info(
-        f"Estimated coverage for {len(ref_coverage)} reference(s) across "
-        f"{len(used_groups)} group(s)"
-    )
-
-    def _reference_rank(ref):
-        # best explained fraction, then most estimated matches; the caller
-        # passes a sorted list, so remaining ties fall back to reference name
-        cov = ref_coverage[ref]
-        return (cov["explained_fraction"], cov["est_matches"])
-
-    # Each group's representative is its best-covered member that meets
-    # min_ref_cov; a group with no qualifying member contributes nothing.
-    group_rep = {}
-    for g in used_groups:
-        # sorted() first: group_members[g] is a set, so an unordered max() would
-        # resolve ties by string hash order, which varies between processes.
-        eligible = sorted(
-            r for r in group_members[g]
-            if ref_coverage[r]["explained_fraction"] >= min_ref_cov
-        )
-        if eligible:
-            group_rep[g] = max(eligible, key=_reference_rank)
-        else:
-            group_rep[g] = None
-            LOGGER.debug(f"Group {g}: no member meets min_ref_cov={min_ref_cov}")
-
-    # Total coverage of each group solution = summed explained fraction of its
-    # representatives.
-    scored = []
-    for solution in group_solutions:
-        reps = [group_rep[g] for g in solution if group_rep[g] is not None]
-        if not reps:
-            continue
-        fractions = [ref_coverage[r]["explained_fraction"] for r in reps]
-        total_coverage = sum(fractions)
-        scored.append({
-            "references": sorted(reps),
-            "num_refs": len(reps),
-            "total_coverage": total_coverage,
-            "summed_est_matches": sum(ref_coverage[r]["est_matches"] for r in reps),
-            "min_explained_fraction": min(fractions),
-            "avg_explained_fraction": total_coverage / len(fractions),
-            "per_ref": {r: ref_coverage[r] for r in reps},
-        })
-
-    LOGGER.info(
-        f"{len(scored)} of {len(group_solutions)} group solution(s) yielded a "
-        f"qualifying reference set (min_ref_cov={min_ref_cov})"
-    )
-
-    if not scored:
+    if not reps:
         LOGGER.warning(
-            f"No group solution met the reference-coverage threshold "
-            f"(min_ref_cov={min_ref_cov}); nothing selected. Consider lowering "
-            f"--min-ref-cov."
+            f"No reference in the optimal cover met the reference-coverage "
+            f"threshold (min_ref_cov={min_ref_cov}); nothing selected. Consider "
+            f"lowering --min-ref-cov."
         )
         _log_query_coverage({}, query_contigs)
         if outdir is not None:
@@ -574,21 +579,18 @@ def best(paf, min_query_cov=0.10, min_ref_cov=0.50, outdir=None, query_contigs=N
             _write_contig_summary({}, query_contigs, outdir)
         return []
 
-    # Rank every solution by the deterministic cascade; the winner is first.
-    ranked = sorted(scored, key=_solution_rank)
-    winner = ranked[0]
-    for m in ranked:
-        m["selected"] = m is winner
-
-    best_total = winner["total_coverage"]
-    tied = [m for m in ranked if m["total_coverage"] == best_total]
-    if len(tied) > 1:
-        LOGGER.info(
-            f"{len(tied)} group solution(s) tied at total coverage "
-            f"{best_total:.4f}; resolved deterministically"
-        )
-    else:
-        LOGGER.info(f"Best total coverage {best_total:.4f} (single best solution)")
+    fractions = [ref_coverage[r]["explained_fraction"] for r in reps]
+    total_coverage = sum(fractions)
+    winner = {
+        "references": sorted(reps),
+        "num_refs": len(reps),
+        "total_coverage": total_coverage,
+        "summed_est_matches": sum(ref_coverage[r]["est_matches"] for r in reps),
+        "min_explained_fraction": min(fractions),
+        "avg_explained_fraction": total_coverage / len(fractions),
+        "per_ref": {r: ref_coverage[r] for r in reps},
+        "selected": True,
+    }
 
     LOGGER.info(
         f"Selected reference set: references={sorted(winner['references'])}, "
@@ -611,7 +613,7 @@ def best(paf, min_query_cov=0.10, min_ref_cov=0.50, outdir=None, query_contigs=N
         )
 
     if outdir is not None:
-        _write_selection_metrics(ranked, outdir)
+        _write_selection_metrics([winner], outdir)
         _write_contig_summary(assignments, query_contigs, outdir)
 
-    return [(m["total_coverage"], m["references"]) for m in ranked]
+    return [(winner["total_coverage"], winner["references"])]

@@ -257,7 +257,7 @@ class References:
                 f"(optionally gzipped)."
             )
 
-        LOGGER.info(
+        LOGGER.debug(
             f"Classified {p.name} as {fmt.upper()}"
             f"{' (gzipped)' if gzipped else ''}"
         )
