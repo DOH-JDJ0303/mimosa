@@ -315,11 +315,11 @@ def _log_query_coverage(assignments, query_contigs):
 
     missed = sorted(set(query_contigs) - set(assignments))
     if missed:
+        pct = 100 * len(missed) / len(query_contigs)
         LOGGER.warning(
-            f"{len(missed)} contig(s) not explained by any selected reference: "
-            f"{missed[:5]}{' ...' if len(missed) > 5 else ''}"
+            f"{len(missed)} contig(s) ({pct:.1f}%) not explained by any selected reference"
         )
-
+        
     return {
         "contigs_total": total_n,
         "contigs_covered": covered_n,

@@ -1,0 +1,6 @@
+screed>=1.2
+numpy
+scipy
+
+[dev]
+pytest>=8
