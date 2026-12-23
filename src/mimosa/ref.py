@@ -17,10 +17,12 @@ internal shape that the rest of ``vaper_refs.py`` can consume:
     }
 
 Naming follows VAPER's convention. JSONL records are named from their taxon,
-segment, and variant fields joined with ``_``, skipping any that are absent, so
+segment, and variant fields joined with ``-``, so
 ``{"taxon": "Influenza A", "segment": "4", "variant": "H3"}`` becomes
-``Influenza-A_4_H3``. When ``vaper_utils.get_ref_name`` is importable it is used
-instead, so the pipeline and this module always agree.
+``Influenza_A-4-H3``. An existing ``name`` takes precedence. If some of the
+three fields are absent, ``basename`` is used, then whichever fields are present,
+so an unsegmented virus still gets a meaningful name. When
+``vaper_utils.get_ref_name`` is importable it is used instead.
 
 FASTA inputs carry no structured metadata, so species, segment, and everything
 else in the defline is ignored: only the first whitespace-delimited token of the
@@ -84,8 +86,8 @@ LEGAL_BASES = {
     "K", "M", "B", "D", "H", "V", "N",
 }
 
-# Metadata fields joined with "-" to name a JSONL reference. All three must be
-# present, matching vaper_utils.get_ref_name.
+# Metadata fields joined with "-" to name a JSONL reference. Records with only
+# some of them are still named from those, unless they carry a basename.
 NAME_FIELDS = ("taxon", "segment", "variant")
 
 # Runs of these collapse to "_", per vaper_utils.safe_filename.
@@ -494,17 +496,21 @@ class References:
         name_fields: tuple[str, ...] = NAME_FIELDS,
     ) -> str:
         """
-        Name a JSONL reference the way ``vaper_utils.get_ref_name`` does.
+        Name a JSONL reference from its metadata.
 
-        Used only when ``vaper_utils`` cannot be imported; the real function
-        takes precedence whenever it is available. The rules, in order:
+        Used only when ``vaper_utils`` cannot be imported; its ``get_ref_name``
+        takes precedence whenever it is available. Rules 1-3 and 5 follow that
+        function; rule 4 is an addition here. The rules, in order:
 
         1. an existing ``name``, on the record or in its metadata;
         2. ``taxon``-``segment``-``variant``, but only when all three are
            present, so ``{"taxon": "Influenza A", "segment": "4",
            "variant": "H3"}`` becomes ``Influenza_A-4-H3``;
         3. ``basename``, on the record only;
-        4. the generic ``Reference``.
+        4. whichever of ``taxon``, ``segment``, and ``variant`` are present, so
+           ``{"taxon": "SARS-CoV-2", "variant": "XBB.1.5"}`` becomes
+           ``SARS-CoV-2-XBB.1.5``;
+        5. the generic ``Reference``.
 
         Every result passes through :meth:`safe_filename`, which turns runs of
         unsafe characters (spaces included) into ``_`` while preserving ``-``,
@@ -525,7 +531,12 @@ class References:
         if basename:
             return cls.safe_filename(basename)
 
-        # 4 - generic
+        # 4 - whichever name fields are present (e.g. unsegmented viruses)
+        present = [p for p in (cls._meta_field(rec, k) for k in name_fields) if p]
+        if present:
+            return cls.safe_filename("-".join(present))
+
+        # 5 - generic
         return GENERIC_NAME
 
     # ------------------------------------------------------------------ #
